@@ -1,4 +1,4 @@
-FROM nikolaik/python-nodejs:python3.11-nodejs24-alpine@sha256:f5f3688c6a25b348ed196cc159bf7fa0538454a7d8775560bc4052d57c971645
+FROM nikolaik/python-nodejs:python3.11-nodejs24-alpine@sha256:c3a3f7772eb8d41b69101cf4750d5134a9a4084f2b4fb532d7d295b29f7cb1c5
 
 # ca-certificates 20261020-r0 distrusts the compromised eMudhra intermediates;
 # the base image ships an older version.
