@@ -30,6 +30,8 @@ export class MissingProjectVersionError extends Error {
     }
 }
 
+const maxReportedOmittedFiles = 5;
+
 export class Indexer {
     program: Program;
     importResolver: ImportResolver;
@@ -148,7 +150,11 @@ export class Indexer {
         }
     }
 
-    public index(): void {
+    /**
+     * Writes the index, and returns the relative paths of the files that were
+     * omitted from it because an error was thrown while emitting them.
+     */
+    public index(): string[] {
         const token = {
             isCancellationRequested: false,
             onCancellationRequested: Event.None,
@@ -239,8 +245,9 @@ export class Indexer {
         withStatus('Analyze project and dependencies', analyzer_fn);
 
         let externalSymbols: Map<string, scip.SymbolInformation> = new Map();
+        const omittedFiles: string[] = [];
+        let firstError: { currentFilepath: string; error: unknown } | undefined;
         withStatus('Parse and emit SCIP', (progress) => {
-            const typeEvaluator = this.program.evaluator!;
             projectSourceFiles.forEach((sourceFile, index) => {
                 progress.progress(`(${index}/${projectSourceFiles.length}): ${sourceFile.getFilePath()}`);
 
@@ -256,7 +263,7 @@ export class Indexer {
                     document: doc,
                     externalSymbols,
                     sourceFile: sourceFile,
-                    evaluator: typeEvaluator,
+                    evaluator: this.program.evaluator!,
                     program: this.program,
                     pyrightConfig: this.pyrightConfig,
                     scipConfig: this.scipConfig,
@@ -267,10 +274,17 @@ export class Indexer {
                 try {
                     visitor.walk(tree);
                 } catch (e) {
-                    throw {
-                        currentFilepath: sourceFile.getFilePath(),
-                        error: e,
-                    };
+                    const failure = { currentFilepath: filepath, error: e };
+                    if (this.scipConfig.dev) {
+                        throw failure;
+                    }
+                    firstError = firstError ?? failure;
+                    omittedFiles.push(doc.relative_path);
+                    // The error may have left the evaluator in an inconsistent state.
+                    // Setting the import resolver replaces it with a fresh one, which is
+                    // what Program does when an error escapes from its own evaluator calls.
+                    this.program.setImportResolver(this.importResolver);
+                    return;
                 }
 
                 if (doc.occurrences.length === 0) {
@@ -286,6 +300,10 @@ export class Indexer {
             });
         });
 
+        if (firstError && omittedFiles.length === projectSourceFiles.length) {
+            throw firstError;
+        }
+
         withStatus('Writing external symbols to SCIP index', () => {
             const externalSymbolIndex = new scip.Index();
             externalSymbolIndex.external_symbols = Array.from(externalSymbols.values());
@@ -293,6 +311,21 @@ export class Indexer {
         });
 
         sendStatus(`Sucessfully wrote SCIP index to ${this.scipConfig.output}`);
+
+        if (firstError) {
+            const paths = omittedFiles.slice(0, maxReportedOmittedFiles).map((file) => `  ${file}`);
+            if (omittedFiles.length > maxReportedOmittedFiles) {
+                paths.push(`  ... and ${omittedFiles.length - maxReportedOmittedFiles} more`);
+            }
+            console.warn(
+                `\nWarning: omitted ${omittedFiles.length} of ${projectSourceFiles.length} file(s) from the index ` +
+                    `because of errors while indexing them:\n${paths.join('\n')}\n` +
+                    'Please create an issue at github.com/sourcegraph/scip-python with the first error:',
+                firstError
+            );
+        }
+
+        return omittedFiles;
     }
 
     private getProjectRoot(): string {
