@@ -10,7 +10,8 @@ import { sendStatus, setQuiet, setShowProgressRateLimit } from './status';
 import { Indexer, MissingProjectVersionError } from './indexer';
 import { exit } from 'process';
 
-export function indexAction(options: IndexOptions): void {
+/** Returns the relative paths of the files that were omitted from the index because of errors. */
+export function indexAction(options: IndexOptions): string[] {
     setQuiet(options.quiet);
     if (options.showProgressRateLimit !== undefined) {
         setShowProgressRateLimit(options.showProgressRateLimit);
@@ -30,6 +31,7 @@ export function indexAction(options: IndexOptions): void {
     //    relative to the project root.
     const outputFile = path.isAbsolute(options.output) ? options.output : path.join(projectRoot, options.output);
     const output = fs.openSync(outputFile, 'w');
+    let omittedFiles: string[];
 
     try {
         let indexer = new Indexer({
@@ -44,7 +46,7 @@ export function indexAction(options: IndexOptions): void {
 
         sendStatus(`Indexing ${projectRoot} with version ${indexer.scipConfig.projectVersion}`);
 
-        indexer.index();
+        omittedFiles = indexer.index();
     } catch (e) {
         if (e instanceof MissingProjectVersionError) {
             console.error('Could not determine the project version. Pass one explicitly with --project-version.');
@@ -61,6 +63,8 @@ export function indexAction(options: IndexOptions): void {
     fs.close(output);
 
     process.chdir(originalWorkdir);
+
+    return omittedFiles;
 }
 
 function snapshotAction(snapshotRoot: string, options: SnapshotOptions): void {
@@ -79,7 +83,7 @@ function snapshotAction(snapshotRoot: string, options: SnapshotOptions): void {
         console.assert(fs.lstatSync(projectRoot).isDirectory());
         console.log(`Output path = ${options.output}`);
 
-        indexAction({
+        const omittedFiles = indexAction({
             projectName: options.projectName,
             projectVersion: options.projectVersion,
             projectNamespace: options.projectNamespace,
@@ -96,7 +100,8 @@ function snapshotAction(snapshotRoot: string, options: SnapshotOptions): void {
         const scipIndexPath = path.join(projectRoot, options.output);
         const scipIndex = scip.Index.deserializeBinary(fs.readFileSync(scipIndexPath));
 
-        let hasDiff = false;
+        // Omitted files have no document to compare below.
+        let hasDiff = omittedFiles.length > 0;
         for (const doc of scipIndex.documents) {
             if (doc.relative_path.startsWith('..')) {
                 continue;

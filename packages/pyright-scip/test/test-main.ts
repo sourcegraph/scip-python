@@ -11,6 +11,7 @@ import * as os from 'os';
 import * as assert from 'assert';
 import { spawnSync } from 'child_process';
 import { Indexer } from '../src/indexer';
+import { TreeVisitor } from '../src/treeVisitor';
 import { setGlobalAssertionFlags, setGlobalContext, checkSometimesAssertions, SeenCondition } from '../src/assertions';
 import { normalizePathCase, isFileSystemCaseSensitive } from 'pyright-internal/common/pathUtils';
 import { PyrightFileSystem } from 'pyright-internal/pyrightFileSystem';
@@ -101,8 +102,9 @@ function processSingleTest(
         return results;
     }
 
+    let omittedFiles: string[];
     try {
-        indexAction({
+        omittedFiles = indexAction({
             projectName: options.projectName ?? '',
             projectVersion: options.projectVersion ?? '',
             projectNamespace: options.projectNamespace,
@@ -120,6 +122,15 @@ function processSingleTest(
             testName,
             type: 'caught-exception',
             message: `Indexing failed: ${error}`,
+        });
+        return results;
+    }
+
+    if (omittedFiles.length > 0) {
+        results.failed.push({
+            testName,
+            type: 'caught-exception',
+            message: `Files omitted from the index: ${omittedFiles.join(', ')}`,
         });
         return results;
     }
@@ -637,6 +648,87 @@ function testMissingProjectVersion(): void {
     }
 }
 
+function testFailingFiles(): void {
+    // macOS temporary directories can be symlinked; match the analyzer's resolved file paths.
+    const projectRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'scip-failing-files-')));
+    const originalWalk = TreeVisitor.prototype.walk;
+    const originalWarn = console.warn;
+    const originalWorkdir = process.cwd();
+    const environment = path.resolve('snapshots/testEnv.json');
+    const evaluators = new Map<string, unknown>();
+    const warnings: string[] = [];
+    let documents: string[] = [];
+    let externalSymbols: string[] = [];
+    // Call the indexer directly, because indexAction exits the process on errors.
+    const index = () => {
+        documents = [];
+        externalSymbols = [];
+        return new Indexer({
+            projectName: 'failing-files',
+            projectVersion: '1.0',
+            projectRoot,
+            cwd: projectRoot,
+            output: 'index.scip',
+            environment,
+            infer: { projectVersionFromCommit: false },
+            quiet: true,
+            dev: false,
+            showProgressRateLimit: undefined,
+            writeIndex: (partialIndex) => {
+                documents.push(...partialIndex.documents.map((doc) => doc.relative_path));
+                externalSymbols.push(...partialIndex.external_symbols.map((symbol) => symbol.symbol));
+            },
+        }).index();
+    };
+    try {
+        process.chdir(projectRoot);
+        TreeVisitor.prototype.walk = function (node) {
+            const name = path.basename(this.config.sourceFile.getFilePath());
+            evaluators.set(name, this.config.evaluator);
+            if (name.startsWith('bad')) {
+                throw new RangeError(`cannot index ${name}`);
+            }
+            originalWalk.call(this, node);
+        };
+        console.warn = (message: string) => warnings.push(message);
+
+        fs.writeFileSync('good.py', 'import os\nprint(os.getcwd())\n');
+        for (const { failing, reported, more } of [
+            { failing: 1, reported: 1, more: undefined },
+            { failing: 5, reported: 5, more: undefined },
+            { failing: 7, reported: 5, more: '... and 2 more' },
+        ]) {
+            const names = Array.from({ length: failing }, (_, i) => `bad${i + 1}.py`);
+            names.forEach((name) => fs.writeFileSync(name, 'x = 1\n'));
+
+            assert.deepStrictEqual(index(), names);
+            assert.deepStrictEqual(documents, ['good.py']);
+            assert.ok(externalSymbols.some((symbol) => symbol.endsWith('/getcwd().')));
+            // Files after a failure must not reuse the evaluator that was interrupted.
+            assert.notStrictEqual(evaluators.get('good.py'), evaluators.get(names[names.length - 1]));
+
+            const reportedWarnings: string[] = warnings.splice(0);
+            assert.strictEqual(reportedWarnings.length, 1);
+            const warning = reportedWarnings[0];
+            assert.ok(warning.includes(`omitted ${failing} of ${failing + 1} file(s)`), warning);
+            names.forEach((name, i) => assert.strictEqual(warning.includes(`  ${name}`), i < reported, warning));
+            assert.strictEqual(warning.match(/\.\.\. and \d+ more/)?.[0], more);
+        }
+
+        // There is nothing useful to write if every file fails.
+        fs.rmSync('good.py');
+        assert.throws(index, (e: any) => {
+            return e.currentFilepath === path.join(projectRoot, 'bad1.py') && e.error instanceof RangeError;
+        });
+        assert.deepStrictEqual(warnings, []);
+    } finally {
+        TreeVisitor.prototype.walk = originalWalk;
+        console.warn = originalWarn;
+        process.chdir(originalWorkdir);
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+}
+
 function unitTests(): void {
     testPyprojectParsing();
     testAnnotatedVariables();
@@ -645,6 +737,7 @@ function unitTests(): void {
     testPyprojectLineEndings();
     testSourceSearchPaths();
     testMissingProjectVersion();
+    testFailingFiles();
     pythonCLITests();
 }
 
