@@ -565,7 +565,7 @@ export class TreeVisitor extends ParseTreeWalker {
         }
 
         const builtinType = this.evaluator.getBuiltInType(node, node.value);
-        if (this.isStdlib(decl, builtinType)) {
+        if (this.canBeBuiltin(decl) && this.isStdlib(decl, builtinType)) {
             this.emitBuiltinScipSymbol(node, builtinType, decl);
             return true;
         }
@@ -790,6 +790,19 @@ export class TreeVisitor extends ParseTreeWalker {
         return true;
     }
 
+    // The builtin type is looked up by name only, so it also exists for an attribute, a
+    // method or a local variable that happens to be called `type`, `filter` or `object`.
+    // Those are declared elsewhere, or inside a class in the case of `str.format`.
+    private canBeBuiltin(decl: Declaration): boolean {
+        if (isIntrinsicDeclaration(decl) || isAliasDeclaration(decl)) {
+            return true;
+        }
+
+        return (
+            getFileInfo(decl.node).moduleName === 'builtins' && !ParseTreeUtils.getEnclosingClassOrFunction(decl.node)
+        );
+    }
+
     private isStdlib(decl: Declaration, builtinType: Type): boolean {
         if (Types.isUnknown(builtinType)) {
             return false;
@@ -899,9 +912,7 @@ export class TreeVisitor extends ParseTreeWalker {
             }
 
             moduleName = nodeFileInfo.moduleName;
-            if (moduleName == 'builtins') {
-                return this.emitBuiltinScipSymbol(node);
-            } else if (Hardcoded.stdlib_module_names.has(moduleName)) {
+            if (Hardcoded.stdlib_module_names.has(moduleName)) {
                 const symbol = this.makeScipSymbol(this.stdlibPackage, moduleName, node);
                 this.emitExternalSymbolInformation(node, symbol, []);
                 return symbol;
