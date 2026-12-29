@@ -741,10 +741,12 @@ export class TreeVisitor extends ParseTreeWalker {
                                     base.details.filePath
                                 )!;
 
-                                const symbol = Symbols.makeClass(
-                                    pythonPackage,
-                                    base.details.moduleName,
-                                    base.details.name
+                                const { moduleName, name } = base.details;
+                                const baseNode = _getClassNode(base);
+                                const symbol = (
+                                    baseNode
+                                        ? this.makeScopedSymbol(pythonPackage, moduleName, baseNode)
+                                        : Symbols.makeClass(pythonPackage, moduleName, name)
                                 ).value;
 
                                 return new scip.Relationship({
@@ -1071,7 +1073,8 @@ export class TreeVisitor extends ParseTreeWalker {
                 return Symbols.makeType(this.getScipSymbol(node.parent!), (node as ClassNode).name.value);
             }
             case ParseNodeType.Function: {
-                let cls = ParseTreeUtils.getEnclosingClass(node, false);
+                // Stop at functions, a function inside a method is not a member of the class.
+                const cls = ParseTreeUtils.getEnclosingClass(node, /* stopAtFunction */ true);
                 if (cls) {
                     return Symbols.makeMethod(this.getScipSymbol(cls), (node as FunctionNode).name!.value);
                 }
@@ -1285,19 +1288,23 @@ export class TreeVisitor extends ParseTreeWalker {
             return ScipSymbol.local(this.counter.next());
         }
 
-        const enclosingClass = ParseTreeUtils.getEnclosingClass(decl.node);
-        if (enclosingClass) {
-            const enclosingClassType = this.evaluator.getTypeOfClass(enclosingClass);
-            if (enclosingClassType) {
-                let classType = enclosingClassType.classType;
-                const pythonPackage = this.guessPackage(classType.details.moduleName, classType.details.filePath)!;
-                const symbol = Symbols.makeClass(pythonPackage, classType.details.moduleName, classType.details.name);
-                return Symbols.makeMethod(symbol, decl.node.name.value);
-            }
-            return ScipSymbol.local(this.counter.next());
-        } else {
-            return Symbols.makeMethod(Symbols.makeModule(pythonPackage, declModuleName), decl.node.name.value);
-        }
+        return this.makeScopedSymbol(pythonPackage, declModuleName, decl.node);
+    }
+
+    // The symbol of a class or function, including all classes and functions around it.
+    private makeScopedSymbol(
+        pythonPackage: PythonPackage,
+        moduleName: string,
+        node: ClassNode | FunctionNode
+    ): ScipSymbol {
+        const enclosing = ParseTreeUtils.getEnclosingClassOrFunction(node);
+        const parent = enclosing
+            ? this.makeScopedSymbol(pythonPackage, moduleName, enclosing)
+            : Symbols.makeModule(pythonPackage, moduleName);
+
+        return node.nodeType === ParseNodeType.Class
+            ? Symbols.makeType(parent, node.name.value)
+            : Symbols.makeMethod(parent, node.name.value);
     }
 
     // NOTE(tech-debt): typeToSymbol's signature doesn't make sense. It returns the
@@ -1675,6 +1682,18 @@ export class TreeVisitor extends ParseTreeWalker {
         console.log(dumper.output);
         console.log('=== END AST DUMP ===\n');
     }
+}
+
+// Returns the class statement that created the type. The binder adds an implicit `__doc__` to
+// the scope of every class statement, so types like `namedtuple('A', 'x')` do not have one.
+function _getClassNode(type: ClassType): ClassNode | undefined {
+    for (const { node } of type.details.fields.get('__doc__')?.getDeclarations() ?? []) {
+        if (node.nodeType === ParseNodeType.Class) {
+            return node;
+        }
+    }
+
+    return undefined;
 }
 
 function _formatModuleName(node: ModuleNameNode): string {
