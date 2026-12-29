@@ -1036,24 +1036,19 @@ export class TreeVisitor extends ParseTreeWalker {
                 // from .modulename import X
                 //      ^^^^^^^^^^^ -> modulename/__init__
 
-                if (node.nameParts.length === 0) {
-                    if (node.leadingDots > 0) {
-                        return ScipSymbol.local(this.counter.next());
-                    }
-
-                    softAssert(false, 'Unknown ModuleNamer to handle', node);
+                const absoluteName = _absoluteModuleName(node);
+                if (!absoluteName) {
+                    softAssert(node.leadingDots > 0, 'Unknown ModuleNamer to handle', node);
                     return ScipSymbol.local(this.counter.next());
                 }
 
-                const namePart = node.nameParts[0];
-                if (Hardcoded.stdlib_module_names.has(namePart.value)) {
+                // A relative import never refers to the standard library,
+                // even when the module is called `types` or `logging`.
+                if (node.leadingDots === 0 && Hardcoded.stdlib_module_names.has(node.nameParts[0].value)) {
                     pythonPackage = this.stdlibPackage;
                 }
 
-                return Symbols.makeModuleInit(
-                    pythonPackage,
-                    node.nameParts.map((namePart) => namePart.value).join('.')
-                );
+                return Symbols.makeModuleInit(pythonPackage, absoluteName);
             }
             case ParseNodeType.MemberAccess: {
                 softAssert(false, 'Not supposed to get a member access');
@@ -1208,7 +1203,8 @@ export class TreeVisitor extends ParseTreeWalker {
                     }
                 }
 
-                const type = this.getAliasedSymbolTypeForName(node, node.name.value);
+                // With `import X as Y`, only Y is in scope.
+                const type = this.getAliasedSymbolTypeForName(node, (node.alias ?? node.name).value);
                 if (type) {
                     switch (type.category) {
                         case TypeCategory.Module: {
@@ -1220,9 +1216,10 @@ export class TreeVisitor extends ParseTreeWalker {
                                     const pythonPackage =
                                         this.moduleNameNodeToPythonPackage(parent.module) || this.projectPackage;
 
+                                    const parentName = _absoluteModuleName(parent.module);
                                     return Symbols.makeModuleInit(
                                         pythonPackage,
-                                        [...parent.module.nameParts, node.name].map((part) => part.value).join('.')
+                                        parentName ? `${parentName}.${node.name.value}` : node.name.value
                                     );
                                 }
                             }
@@ -1686,6 +1683,28 @@ function _formatModuleName(node: ModuleNameNode): string {
     moduleName += node.nameParts.map((part) => part.value).join('.');
 
     return moduleName;
+}
+
+// Returns the dotted name of an imported module without leading dots. A relative name is
+// resolved against the module containing the import, so that it matches the name that
+// visitModule uses for the definition. Returns an empty string if there is no such name,
+// for example for `from . import x` in a file that is not inside a package.
+function _absoluteModuleName(node: ModuleNameNode): string {
+    const nameParts = node.nameParts.map((part) => part.value);
+    if (node.leadingDots === 0) {
+        return nameParts.join('.');
+    }
+
+    const { filePath, moduleName } = getFileInfo(node);
+    const parentParts = moduleName.split('.').filter((part) => part.length > 0);
+
+    // The first dot is the package containing the file, which is the module itself for `__init__.py`.
+    const levelsUp = path.basename(filePath).startsWith('__init__.') ? node.leadingDots - 1 : node.leadingDots;
+    if (levelsUp > parentParts.length) {
+        return '';
+    }
+
+    return [...parentParts.slice(0, parentParts.length - levelsUp), ...nameParts].join('.');
 }
 
 // Based off of: convertHoverResults
