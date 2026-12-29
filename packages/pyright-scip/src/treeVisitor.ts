@@ -901,7 +901,7 @@ export class TreeVisitor extends ParseTreeWalker {
             moduleName = nodeFileInfo.moduleName;
             if (moduleName == 'builtins') {
                 return this.emitBuiltinScipSymbol(node);
-            } else if (Hardcoded.stdlib_module_names.has(moduleName)) {
+            } else if (this.isStdlibModule(node, moduleName)) {
                 const symbol = this.makeScipSymbol(this.stdlibPackage, moduleName, node);
                 this.emitExternalSymbolInformation(node, symbol, []);
                 return symbol;
@@ -1386,6 +1386,26 @@ export class TreeVisitor extends ParseTreeWalker {
                 enclosing_range: decl && parseNodeToRange(decl, this.fileInfo!.lines).toLsif(),
             })
         );
+    }
+
+    // Whether the module that contains the node is part of the standard library.
+    private isStdlibModule(node: ParseNode, moduleName: string): boolean {
+        // The list only has top-level modules, `unittest.mock` is covered by `unittest`.
+        if (!Hardcoded.stdlib_module_names.has(moduleName.split('.')[0])) {
+            return false;
+        }
+
+        // A project can have its own `types.py` or `email` package. The bundled stubs can be
+        // inside the project too, when scip-python is installed in its `node_modules`.
+        const { typeshedPath } = this.config.pyrightConfig;
+        if (
+            typeshedPath &&
+            path.resolve(getFileInfo(node).filePath).startsWith(path.resolve(typeshedPath) + path.sep)
+        ) {
+            return true;
+        }
+
+        return this.getPackageInfo(node, moduleName) !== this.projectPackage;
     }
 
     // TODO: Can remove module name? or should I pass more info in...
